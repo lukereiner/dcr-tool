@@ -8,8 +8,8 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { Readable } from "stream";
 import sanitizeSheetCellValue from "../utils/sanitizeSheetCellValue.js";
-import { handleDriveUploadMiddleware } from "../middleware/driveUpload.js"
-import { createRateLimiters } from "../middleware/rateLimiters.js"
+import { handleDriveUploadMiddleware } from "../middleware/driveUpload.js";
+import { createRateLimiters } from "../middleware/rateLimiters.js";
 
 dotenv.config();
 
@@ -22,7 +22,7 @@ app.use(express.json({ limit: "1mb" }));
 const PORT = process.env.PORT || 5000;
 
 const SESSION_COOKIE_NAME = "dcr_session";
-const INACTIVITY_WINDOW_MS = 90 * 24 * 60 * 60 * 1000; // 90 days sliding inactivity timeout
+const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000; // 7-day fixed session
 const REFRESH_BUFFER_MS = 5 * 60 * 1000; // Refresh access token 5 min before expiry
 const GOOGLE_CLIENT_ID =
   process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || "";
@@ -38,7 +38,6 @@ const allowedOrigins = new Set(
     .map((origin) => origin.trim())
     .filter(Boolean),
 );
-
 
 app.use(
   cors({
@@ -130,8 +129,12 @@ function parseCookies(req) {
     const idx = pair.indexOf("=");
     if (idx === -1) return;
     const name = pair.slice(0, idx).trim();
-    const val = decodeURIComponent(pair.slice(idx + 1).trim());
-    cookies[name] = val;
+    const rawVal = pair.slice(idx + 1).trim();
+    try {
+      cookies[name] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[name] = rawVal;
+    }
   });
 
   return cookies;
@@ -143,24 +146,27 @@ const { authLimiter, apiLimiter, uploadLimiter } = createRateLimiters({
   sessionCookieName: SESSION_COOKIE_NAME,
 });
 
-
 app.use("/api/auth/google", authLimiter);
 app.use("/api", apiLimiter);
 
 function isHttpsRequest(req) {
-  if (req.secure) return true;
-  const proto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
-  return proto === "https";
+  return Boolean(req.secure);
 }
 
 function setSessionCookie(req, res, sessionData) {
   const encryptedValue = encryptSessionPayload(sessionData);
+  const remainingMs = Math.max(
+    0,
+    Number(sessionData.sessionExpiresAt || 0) - Date.now(),
+  );
+  const maxAgeSeconds = Math.floor(remainingMs / 1000);
+
   const cookieParts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(encryptedValue)}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
-    `Max-Age=${Math.floor(INACTIVITY_WINDOW_MS / 1000)}`,
+    `Max-Age=${maxAgeSeconds}`,
   ];
   if (isHttpsRequest(req)) {
     cookieParts.push("Secure");
@@ -195,11 +201,12 @@ function createOAuthClient() {
   );
 }
 
-// Validates the 2-hour sliding inactivity window and refreshes access_token if needed
+// Validates the 7-day fixed session and refreshes the Google access_token if needed
 async function resolveActiveSession(req, res) {
   const cookies = parseCookies(req);
   const rawCookie = cookies[SESSION_COOKIE_NAME];
   const session = decryptSessionPayload(rawCookie);
+
 
   if (!session || !session.access_token) {
     const err = new Error("Authentication required. Please sign in.");
@@ -207,17 +214,18 @@ async function resolveActiveSession(req, res) {
     throw err;
   }
 
-  const now = Date.now();
-  const lastActive = Number(session.lastActive || 0);
 
-  if (!lastActive || now - lastActive > INACTIVITY_WINDOW_MS) {
+  const now = Date.now();
+  const sessionExpiresAt = Number(session.sessionExpiresAt || 0);
+
+
+  if (!sessionExpiresAt || now >= sessionExpiresAt) {
     clearSessionCookie(req, res);
-    const err = new Error(
-      "Session expired due inactivity. Please sign in again.",
-    );
+    const err = new Error("Session expired. Please sign in again.");
     err.statusCode = 401;
     throw err;
   }
+
 
   const oauth2Client = createOAuthClient();
   oauth2Client.setCredentials({
@@ -226,19 +234,23 @@ async function resolveActiveSession(req, res) {
     expiry_date: session.expiry_date,
   });
 
+
   let updatedAccessToken = session.access_token;
   let updatedExpiryDate = session.expiry_date || now + 3600 * 1000;
-  let needsCookieUpdate = true;
+  let needsCookieUpdate = false;
+
 
   const isExpiringSoon =
     !session.expiry_date ||
     Number(session.expiry_date) - now <= REFRESH_BUFFER_MS;
+
 
   if (isExpiringSoon && session.refresh_token) {
     try {
       const { credentials } = await oauth2Client.refreshAccessToken();
       if (credentials.access_token) {
         updatedAccessToken = credentials.access_token;
+        needsCookieUpdate = true;
         oauth2Client.setCredentials({
           ...credentials,
           refresh_token: credentials.refresh_token || session.refresh_token,
@@ -261,16 +273,16 @@ async function resolveActiveSession(req, res) {
     }
   }
 
-  const nextSession = {
-    ...session,
-    access_token: updatedAccessToken,
-    expiry_date: updatedExpiryDate,
-    lastActive: now,
-  };
 
   if (needsCookieUpdate && res) {
-    setSessionCookie(req, res, nextSession);
+    setSessionCookie(req, res, {
+      ...session,
+      access_token: updatedAccessToken,
+      expiry_date: updatedExpiryDate,
+      sessionExpiresAt,
+    });
   }
+
 
   return {
     oauth2Client,
@@ -837,7 +849,7 @@ app.post("/api/auth/google", async (req, res) => {
       refresh_token: tokens.refresh_token || "",
       expiry_date: tokens.expiry_date || now + 3600 * 1000,
       email,
-      lastActive: now,
+      sessionExpiresAt: now + SESSION_DURATION_MS,
     });
 
     res.json({ authenticated: true, email });
