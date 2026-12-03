@@ -6,8 +6,10 @@ import dotenv from "dotenv";
 import NodeCache from "node-cache";
 import path from "path";
 import { fileURLToPath } from "url";
-import multer from "multer";
 import { Readable } from "stream";
+import sanitizeSheetCellValue from "../utils/sanitizeSheetCellValue.js";
+import { handleDriveUploadMiddleware } from "../middleware/driveUpload.js"
+import { createRateLimiters } from "../middleware/rateLimiters.js"
 
 dotenv.config();
 
@@ -15,6 +17,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set("trust proxy", Number(process.env.TRUST_PROXY || 1));
+app.use(express.json({ limit: "1mb" }));
 const PORT = process.env.PORT || 5000;
 
 const SESSION_COOKIE_NAME = "dcr_session";
@@ -25,20 +29,28 @@ const GOOGLE_CLIENT_ID =
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
 const SESSION_SECRET = process.env.SESSION_SECRET || "";
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-});
-
 const cache = new NodeCache({ stdTTL: 300, checkperiod: 60 });
 const pendingRequests = new Map();
 
+const allowedOrigins = new Set(
+  (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+);
+
+
 app.use(
   cors({
-    origin: true,
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.has(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
     credentials: true,
   }),
 );
-app.use(express.json());
 
 const MASTER_SPREADSHEET_ID = "1TrsDRv-aoCxPLzCp0ma6JlwamJPT13JuKuIda-5Uvdg";
 const DATA_VAL_TAB = "Data Val (Cable Replacement)";
@@ -79,7 +91,10 @@ function encryptSessionPayload(payload) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const json = JSON.stringify(payload);
-  const encrypted = Buffer.concat([cipher.update(json, "utf8"), cipher.final()]);
+  const encrypted = Buffer.concat([
+    cipher.update(json, "utf8"),
+    cipher.final(),
+  ]);
   const authTag = cipher.getAuthTag();
   return `${iv.toString("base64url")}.${authTag.toString("base64url")}.${encrypted.toString("base64url")}`;
 }
@@ -121,6 +136,16 @@ function parseCookies(req) {
 
   return cookies;
 }
+
+const { authLimiter, apiLimiter, uploadLimiter } = createRateLimiters({
+  parseCookies,
+  decryptSessionPayload,
+  sessionCookieName: SESSION_COOKIE_NAME,
+});
+
+
+app.use("/api/auth/google", authLimiter);
+app.use("/api", apiLimiter);
 
 function isHttpsRequest(req) {
   if (req.secure) return true;
@@ -229,9 +254,7 @@ async function resolveActiveSession(req, res) {
       );
       if (session.expiry_date && now >= Number(session.expiry_date)) {
         clearSessionCookie(req, res);
-        const err = new Error(
-          "Google session expired. Please sign in again.",
-        );
+        const err = new Error("Google session expired. Please sign in again.");
         err.statusCode = 401;
         throw err;
       }
@@ -920,7 +943,13 @@ app.get("/api/sheet", async (req, res) => {
 
     const tabs = await getSpreadsheetTabs(sheets, spreadsheetId, forceRefresh);
 
-    res.json({ values, dropdownOptions, formLinks, region: targetRegion, tabs });
+    res.json({
+      values,
+      dropdownOptions,
+      formLinks,
+      region: targetRegion,
+      tabs,
+    });
   } catch (error) {
     console.error(
       "Error fetching sheet:",
@@ -945,6 +974,8 @@ app.post("/api/sheet/cell", async (req, res) => {
         .json({ error: "Missing cell coordinate (e.g. B2)" });
     }
 
+    const safeValue = sanitizeSheetCellValue(value);
+
     const { targetRegion, spreadsheetId } = await resolveRegionSpreadsheet(
       req,
       sheets,
@@ -955,7 +986,7 @@ app.post("/api/sheet/cell", async (req, res) => {
       spreadsheetId,
       range: `'${tabName}'!${cell}`,
       valueInputOption: "USER_ENTERED",
-      requestBody: { values: [[value]] },
+      requestBody: { values: [[safeValue]] },
     });
 
     cache.del(`sheet_bundle_${targetRegion.id}_${tabName}`);
@@ -1048,7 +1079,8 @@ app.get("/api/dcr/:dcrId", async (req, res) => {
       }
     }
 
-    const formRespHeaders = (formResponseRows && formResponseRows[0]) || headers;
+    const formRespHeaders =
+      (formResponseRows && formResponseRows[0]) || headers;
     const formRespTargetRow =
       formRespFoundIndex !== -1
         ? formResponseRows[formRespFoundIndex]
@@ -1575,7 +1607,7 @@ app.post("/api/dcr/:dcrId/batch", async (req, res) => {
       Object.entries(updates).forEach(([colLetter, value]) => {
         mainData.push({
           range: `'${MAIN_TAB}'!${colLetter.trim().toUpperCase()}${updatedMainRow}`,
-          values: [[value ?? ""]],
+          values: [[sanitizeSheetCellValue(value)]],
         });
       });
     }
@@ -1600,7 +1632,7 @@ app.post("/api/dcr/:dcrId/batch", async (req, res) => {
       Object.entries(formResponseUpdates).forEach(([colLetter, value]) => {
         formRespData.push({
           range: `'${FORM_RESPONSES_TAB}'!${colLetter.trim().toUpperCase()}${updatedFormRespRow}`,
-          values: [[value ?? ""]],
+          values: [[sanitizeSheetCellValue(value)]],
         });
       });
     }
@@ -1819,7 +1851,8 @@ async function runWithConcurrency(items, concurrency, worker, signal = null) {
 
 app.post(
   "/api/drive/folder/:folderId/upload",
-  upload.array("files"),
+  uploadLimiter,
+  handleDriveUploadMiddleware,
   async (req, res) => {
     const abortController = new AbortController();
     const { signal } = abortController;
@@ -2089,9 +2122,7 @@ app.delete("/api/drive/file/:fileId", async (req, res) => {
   } catch (err) {
     console.error("Error moving file to Google Drive trash:", err);
     const status = err.statusCode || err?.response?.status || 500;
-    res
-      .status(status)
-      .json({ error: err.message || "Failed to trash file" });
+    res.status(status).json({ error: err.message || "Failed to trash file" });
   }
 });
 
@@ -2197,11 +2228,7 @@ async function resolveMasterDropdownOptions(sheets) {
   try {
     const metaRes = await sheets.spreadsheets.get({
       spreadsheetId: MASTER_SPREADSHEET_ID,
-      ranges: [
-        "'Summary'!C2",
-        "'System Ext Data'!B2",
-        "'System Ext Data'!B4",
-      ],
+      ranges: ["'Summary'!C2", "'System Ext Data'!B2", "'System Ext Data'!B4"],
       fields: "sheets(properties.title,data.rowData.values.dataValidation)",
     });
 
@@ -2331,11 +2358,13 @@ app.post("/api/master/control", async (req, res) => {
       });
     }
 
+    const safeValue = sanitizeSheetCellValue(value);
+
     await sheets.spreadsheets.values.update({
       spreadsheetId: MASTER_SPREADSHEET_ID,
       range: `'${tab}'!${cleanCell}`,
       valueInputOption: "USER_ENTERED",
-      requestBody: { values: [[value ?? ""]] },
+      requestBody: { values: [[safeValue]] },
     });
 
     await new Promise((resolve) => setTimeout(resolve, 650));
@@ -2417,11 +2446,13 @@ app.post("/api/master/mileage", async (req, res) => {
       });
     }
 
+    const safeValue = sanitizeSheetCellValue(value);
+
     const updateRes = await sheets.spreadsheets.values.update({
       spreadsheetId: MASTER_SPREADSHEET_ID,
       range: `'Mileage Table'!${cleanCell}`,
       valueInputOption: "USER_ENTERED",
-      requestBody: { values: [[value ?? ""]] },
+      requestBody: { values: [[safeValue]] },
     });
 
     await new Promise((resolve) => setTimeout(resolve, 400));
