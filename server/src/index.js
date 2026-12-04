@@ -10,6 +10,7 @@ import { Readable } from "stream";
 import sanitizeSheetCellValue from "../utils/sanitizeSheetCellValue.js";
 import { handleDriveUploadMiddleware } from "../middleware/driveUpload.js";
 import { createRateLimiters } from "../middleware/rateLimiters.js";
+import { validateDriveId } from "../middleware/validateDriveId.js";
 
 dotenv.config();
 
@@ -207,17 +208,14 @@ async function resolveActiveSession(req, res) {
   const rawCookie = cookies[SESSION_COOKIE_NAME];
   const session = decryptSessionPayload(rawCookie);
 
-
   if (!session || !session.access_token) {
     const err = new Error("Authentication required. Please sign in.");
     err.statusCode = 401;
     throw err;
   }
 
-
   const now = Date.now();
   const sessionExpiresAt = Number(session.sessionExpiresAt || 0);
-
 
   if (!sessionExpiresAt || now >= sessionExpiresAt) {
     clearSessionCookie(req, res);
@@ -226,7 +224,6 @@ async function resolveActiveSession(req, res) {
     throw err;
   }
 
-
   const oauth2Client = createOAuthClient();
   oauth2Client.setCredentials({
     access_token: session.access_token,
@@ -234,16 +231,13 @@ async function resolveActiveSession(req, res) {
     expiry_date: session.expiry_date,
   });
 
-
   let updatedAccessToken = session.access_token;
   let updatedExpiryDate = session.expiry_date || now + 3600 * 1000;
   let needsCookieUpdate = false;
 
-
   const isExpiringSoon =
     !session.expiry_date ||
     Number(session.expiry_date) - now <= REFRESH_BUFFER_MS;
-
 
   if (isExpiringSoon && session.refresh_token) {
     try {
@@ -273,7 +267,6 @@ async function resolveActiveSession(req, res) {
     }
   }
 
-
   if (needsCookieUpdate && res) {
     setSessionCookie(req, res, {
       ...session,
@@ -282,7 +275,6 @@ async function resolveActiveSession(req, res) {
       sessionExpiresAt,
     });
   }
-
 
   return {
     oauth2Client,
@@ -1733,36 +1725,40 @@ app.post("/api/dcr/:dcrId/batch", async (req, res) => {
 // Drive Photo & File Management Endpoints (Upload, List, Stream, Trash)
 // ---------------------------------------------------------------------------
 
-app.get("/api/drive/folder/:folderId/files", async (req, res) => {
-  try {
-    const { folderId } = req.params;
-    const sessionCtx = await resolveActiveSession(req, res);
-    const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
+app.get(
+  "/api/drive/folder/:folderId/files",
+  validateDriveId("folderId"),
+  async (req, res) => {
+    try {
+      const { folderId } = req.params;
+      const sessionCtx = await resolveActiveSession(req, res);
+      const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
 
-    const response = await drive.files.list({
-      q: `'${folderId}' in parents and trashed = false`,
-      fields:
-        "files(id, name, mimeType, thumbnailLink, webViewLink, size, modifiedTime)",
-      pageSize: 100,
-      orderBy: "folder,name",
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-    });
+      const response = await drive.files.list({
+        q: `'${folderId}' in parents and trashed = false`,
+        fields:
+          "files(id, name, mimeType, thumbnailLink, webViewLink, size, modifiedTime)",
+        pageSize: 100,
+        orderBy: "folder,name",
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
 
-    const files = response.data.files || [];
-    const images = files.filter(
-      (f) => f.mimeType && f.mimeType.startsWith("image/"),
-    );
+      const files = response.data.files || [];
+      const images = files.filter(
+        (f) => f.mimeType && f.mimeType.startsWith("image/"),
+      );
 
-    res.json({ files, images });
-  } catch (err) {
-    console.error("Error listing folder files:", err);
-    const status = err.statusCode || err?.response?.status || 500;
-    res
-      .status(status)
-      .json({ error: err.message || "Failed to list folder files" });
-  }
-});
+      res.json({ files, images });
+    } catch (err) {
+      console.error("Error listing folder files:", err);
+      const status = err.statusCode || err?.response?.status || 500;
+      res
+        .status(status)
+        .json({ error: err.message || "Failed to list folder files" });
+    }
+  },
+);
 
 const driveSubfolderCache = new NodeCache({ stdTTL: 180, checkperiod: 60 });
 const pendingFolderCreations = new Map();
@@ -1864,6 +1860,7 @@ async function runWithConcurrency(items, concurrency, worker, signal = null) {
 app.post(
   "/api/drive/folder/:folderId/upload",
   uploadLimiter,
+  validateDriveId("folderId"),
   handleDriveUploadMiddleware,
   async (req, res) => {
     const abortController = new AbortController();
@@ -2114,56 +2111,64 @@ app.post(
   },
 );
 
-app.delete("/api/drive/file/:fileId", async (req, res) => {
-  try {
-    const { fileId } = req.params;
-    const sessionCtx = await resolveActiveSession(req, res);
-    const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
+app.delete(
+  "/api/drive/file/:fileId",
+  validateDriveId("fileId"),
+  async (req, res) => {
+    try {
+      const { fileId } = req.params;
+      const sessionCtx = await resolveActiveSession(req, res);
+      const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
 
-    await drive.files.update({
-      fileId,
-      supportsAllDrives: true,
-      requestBody: {
-        trashed: true,
-      },
-    });
+      await drive.files.update({
+        fileId,
+        supportsAllDrives: true,
+        requestBody: {
+          trashed: true,
+        },
+      });
 
-    driveSubfolderCache.flushAll();
+      driveSubfolderCache.flushAll();
 
-    res.json({ success: true, message: "File moved to Google Drive trash" });
-  } catch (err) {
-    console.error("Error moving file to Google Drive trash:", err);
-    const status = err.statusCode || err?.response?.status || 500;
-    res.status(status).json({ error: err.message || "Failed to trash file" });
-  }
-});
-
-app.get("/api/drive/file/:fileId", async (req, res) => {
-  try {
-    const { fileId } = req.params;
-    const sessionCtx = await resolveActiveSession(req, res);
-    const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
-
-    const response = await drive.files.get(
-      { fileId, alt: "media" },
-      { responseType: "stream" },
-    );
-
-    if (response.headers["content-type"]) {
-      res.setHeader("Content-Type", response.headers["content-type"]);
+      res.json({ success: true, message: "File moved to Google Drive trash" });
+    } catch (err) {
+      console.error("Error moving file to Google Drive trash:", err);
+      const status = err.statusCode || err?.response?.status || 500;
+      res.status(status).json({ error: err.message || "Failed to trash file" });
     }
-    res.setHeader("Cache-Control", "private, max-age=86400");
+  },
+);
 
-    response.data.pipe(res);
-  } catch (error) {
-    console.error(
-      "Error streaming drive file:",
-      error?.response?.data || error.message,
-    );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).send("Failed to stream image");
-  }
-});
+app.get(
+  "/api/drive/file/:fileId",
+  validateDriveId("fileId"),
+  async (req, res) => {
+    try {
+      const { fileId } = req.params;
+      const sessionCtx = await resolveActiveSession(req, res);
+      const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
+
+      const response = await drive.files.get(
+        { fileId, alt: "media" },
+        { responseType: "stream" },
+      );
+
+      if (response.headers["content-type"]) {
+        res.setHeader("Content-Type", response.headers["content-type"]);
+      }
+      res.setHeader("Cache-Control", "private, max-age=86400");
+
+      response.data.pipe(res);
+    } catch (error) {
+      console.error(
+        "Error streaming drive file:",
+        error?.response?.data || error.message,
+      );
+      const status = error.statusCode || error?.response?.status || 500;
+      res.status(status).send("Failed to stream image");
+    }
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Master Dashboard Endpoints (Summary, System Ext Data, Mileage Table)
