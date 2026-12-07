@@ -19,6 +19,10 @@ import {
   validateNonEmptyText,
   escapeSheetTabName,
 } from "../utils/validateSheetParams.js";
+import {
+  sanitizeDriveFolderPath,
+  sanitizeDriveFilePath,
+} from "../utils/sanitizeDrivePath.js";
 
 dotenv.config();
 
@@ -1981,12 +1985,7 @@ app.post(
           throw createAbortError();
         }
 
-        const normalized = String(dirPath || "")
-          .split("/")
-          .map((p) => p.trim())
-          .filter(Boolean)
-          .join("/");
-
+        const normalized = sanitizeDriveFolderPath(dirPath);
         if (!normalized) return folderId;
 
         const cacheKey = `${folderId}::${normalized}`;
@@ -2089,7 +2088,7 @@ app.post(
               .create(
                 {
                   requestBody: {
-                    name: targetFileName || file.originalname,
+                    name: targetFileName,
                     parents: [targetParentId],
                   },
                   media: {
@@ -2117,14 +2116,10 @@ app.post(
             throw createAbortError();
           }
 
-          const relPath = String(relativePaths[idx] || file.originalname || "");
-          const lastSlash = relPath.lastIndexOf("/");
-          const dirPath =
-            lastSlash !== -1 ? relPath.substring(0, lastSlash) : "";
-          const targetFileName =
-            lastSlash !== -1
-              ? relPath.substring(lastSlash + 1)
-              : file.originalname;
+          const { dirPath, fileName: targetFileName } = sanitizeDriveFilePath(
+            relativePaths[idx],
+            file.originalname,
+          );
 
           const targetParentId = await ensureDriveFolder(dirPath, false);
 
