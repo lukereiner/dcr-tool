@@ -11,6 +11,14 @@ import sanitizeSheetCellValue from "../utils/sanitizeSheetCellValue.js";
 import { handleDriveUploadMiddleware } from "../middleware/driveUpload.js";
 import { createRateLimiters } from "../middleware/rateLimiters.js";
 import { validateDriveId } from "../middleware/validateDriveId.js";
+import {
+  validateCellCoordinate,
+  validateColLetter,
+  validatePositiveInt,
+  validateNonNegativeInt,
+  validateNonEmptyText,
+  escapeSheetTabName,
+} from "../utils/validateSheetParams.js";
 
 dotenv.config();
 
@@ -972,12 +980,8 @@ app.post("/api/sheet/cell", async (req, res) => {
     const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
     const { tabName = MAIN_TAB, cell, value } = req.body;
 
-    if (!cell) {
-      return res
-        .status(400)
-        .json({ error: "Missing cell coordinate (e.g. B2)" });
-    }
-
+    const cleanCell = validateCellCoordinate(cell);
+    const cleanTabName = validateNonEmptyText(tabName, "tabName");
     const safeValue = sanitizeSheetCellValue(value);
 
     const { targetRegion, spreadsheetId } = await resolveRegionSpreadsheet(
@@ -986,14 +990,25 @@ app.post("/api/sheet/cell", async (req, res) => {
       sessionCtx,
     );
 
+    const availableTabs = await getSpreadsheetTabs(
+      sheets,
+      spreadsheetId,
+      false,
+    );
+    if (!availableTabs.includes(cleanTabName)) {
+      return res.status(400).json({
+        error: `Tab "${cleanTabName}" does not exist or is not editable in ${targetRegion.name}.`,
+      });
+    }
+
     const response = await sheets.spreadsheets.values.update({
       spreadsheetId,
-      range: `'${tabName}'!${cell}`,
+      range: `'${escapeSheetTabName(cleanTabName)}'!${cleanCell}`,
       valueInputOption: "USER_ENTERED",
       requestBody: { values: [[safeValue]] },
     });
 
-    cache.del(`sheet_bundle_${targetRegion.id}_${tabName}`);
+    cache.del(`sheet_bundle_${targetRegion.id}_${cleanTabName}`);
     res.json({ success: true, updatedRange: response.data.updatedRange });
   } catch (error) {
     console.error(
@@ -1181,18 +1196,20 @@ app.get("/api/dcr/:dcrId", async (req, res) => {
 app.post("/api/dcr/:dcrId/comment", async (req, res) => {
   try {
     const { colLetter, text, sheetRowNumber, sheetId } = req.body;
+    const cleanCol = validateColLetter(colLetter);
+    const cleanText = validateNonEmptyText(text, "comment text");
+    const validRowNumber = validatePositiveInt(
+      sheetRowNumber,
+      "sheetRowNumber",
+    );
+    const validSheetId = validateNonNegativeInt(sheetId, "sheetId");
+
     const sessionCtx = await resolveActiveSession(req, res);
     const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
     const token = sessionCtx.accessToken;
 
-    if (!colLetter || !text || !String(text).trim()) {
-      return res
-        .status(400)
-        .json({ error: "Missing colLetter or comment text." });
-    }
-
-    const colIndex = colLetterToIndex(colLetter);
-    const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+    const colIndex = colLetterToIndex(cleanCol);
+    const rowIndex = validRowNumber - 1;
     const { spreadsheetId } = await resolveRegionSpreadsheet(
       req,
       sheets,
@@ -1205,9 +1222,9 @@ app.post("/api/dcr/:dcrId/comment", async (req, res) => {
         requests: [
           {
             insertComment: {
-              content: text.trim(),
+              content: cleanText,
               coordinate: {
-                sheetId: Number(sheetId) || 0,
+                sheetId: validSheetId,
                 rowIndex,
                 columnIndex: colIndex,
               },
@@ -1222,7 +1239,7 @@ app.post("/api/dcr/:dcrId/comment", async (req, res) => {
       spreadsheetId,
       MAIN_TAB,
       rowIndex,
-      sheetRowNumber,
+      validRowNumber,
     );
     res.json({ success: true, comments: updatedComments });
   } catch (error) {
@@ -1238,8 +1255,16 @@ app.post("/api/dcr/:dcrId/comment", async (req, res) => {
 
 app.patch("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
   try {
-    const { commentId } = req.params;
-    const { text, sheetRowNumber } = req.body;
+    const cleanCommentId = validateNonEmptyText(
+      req.params.commentId,
+      "commentId",
+    );
+    const cleanText = validateNonEmptyText(req.body?.text, "comment text");
+    const validRowNumber = validatePositiveInt(
+      req.body?.sheetRowNumber,
+      "sheetRowNumber",
+    );
+
     const sessionCtx = await resolveActiveSession(req, res);
     const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
     const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
@@ -1252,18 +1277,18 @@ app.patch("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
 
     await drive.comments.update({
       fileId: spreadsheetId,
-      commentId,
+      commentId: cleanCommentId,
       fields: "id",
-      requestBody: { content: text.trim() },
+      requestBody: { content: cleanText },
     });
 
-    const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+    const rowIndex = validRowNumber - 1;
     const { comments: updatedComments } = await getNativeCellComments(
       token,
       spreadsheetId,
       MAIN_TAB,
       rowIndex,
-      sheetRowNumber,
+      validRowNumber,
     );
     res.json({ success: true, comments: updatedComments });
   } catch (error) {
@@ -1279,8 +1304,16 @@ app.patch("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
 
 app.post("/api/dcr/:dcrId/comment/:commentId/reply", async (req, res) => {
   try {
-    const { commentId } = req.params;
-    const { text, sheetRowNumber } = req.body;
+    const cleanCommentId = validateNonEmptyText(
+      req.params.commentId,
+      "commentId",
+    );
+    const cleanText = validateNonEmptyText(req.body?.text, "reply text");
+    const validRowNumber = validatePositiveInt(
+      req.body?.sheetRowNumber,
+      "sheetRowNumber",
+    );
+
     const sessionCtx = await resolveActiveSession(req, res);
     const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
     const token = sessionCtx.accessToken;
@@ -1296,9 +1329,9 @@ app.post("/api/dcr/:dcrId/comment/:commentId/reply", async (req, res) => {
         requests: [
           {
             addCommentReply: {
-              commentId,
+              commentId: cleanCommentId,
               post: {
-                content: text.trim(),
+                content: cleanText,
               },
             },
           },
@@ -1306,13 +1339,13 @@ app.post("/api/dcr/:dcrId/comment/:commentId/reply", async (req, res) => {
       },
     });
 
-    const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+    const rowIndex = validRowNumber - 1;
     const { comments: updatedComments } = await getNativeCellComments(
       token,
       spreadsheetId,
       MAIN_TAB,
       rowIndex,
-      sheetRowNumber,
+      validRowNumber,
     );
     res.json({ success: true, comments: updatedComments });
   } catch (error) {
@@ -1330,8 +1363,17 @@ app.patch(
   "/api/dcr/:dcrId/comment/:commentId/reply/:replyId",
   async (req, res) => {
     try {
-      const { commentId, replyId } = req.params;
-      const { text, sheetRowNumber } = req.body;
+      const cleanCommentId = validateNonEmptyText(
+        req.params.commentId,
+        "commentId",
+      );
+      const cleanReplyId = validateNonEmptyText(req.params.replyId, "replyId");
+      const cleanText = validateNonEmptyText(req.body?.text, "reply text");
+      const validRowNumber = validatePositiveInt(
+        req.body?.sheetRowNumber,
+        "sheetRowNumber",
+      );
+
       const sessionCtx = await resolveActiveSession(req, res);
       const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
       const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
@@ -1344,19 +1386,19 @@ app.patch(
 
       await drive.replies.update({
         fileId: spreadsheetId,
-        commentId,
-        replyId,
+        commentId: cleanCommentId,
+        replyId: cleanReplyId,
         fields: "id",
-        requestBody: { content: text.trim() },
+        requestBody: { content: cleanText },
       });
 
-      const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+      const rowIndex = validRowNumber - 1;
       const { comments: updatedComments } = await getNativeCellComments(
         token,
         spreadsheetId,
         MAIN_TAB,
         rowIndex,
-        sheetRowNumber,
+        validRowNumber,
       );
       res.json({ success: true, comments: updatedComments });
     } catch (error) {
@@ -1375,8 +1417,16 @@ app.delete(
   "/api/dcr/:dcrId/comment/:commentId/reply/:replyId",
   async (req, res) => {
     try {
-      const { commentId, replyId } = req.params;
-      const sheetRowNumber = req.query.sheetRowNumber;
+      const cleanCommentId = validateNonEmptyText(
+        req.params.commentId,
+        "commentId",
+      );
+      const cleanReplyId = validateNonEmptyText(req.params.replyId, "replyId");
+      const validRowNumber = validatePositiveInt(
+        req.query.sheetRowNumber,
+        "sheetRowNumber",
+      );
+
       const sessionCtx = await resolveActiveSession(req, res);
       const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
       const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
@@ -1389,17 +1439,17 @@ app.delete(
 
       await drive.replies.delete({
         fileId: spreadsheetId,
-        commentId,
-        replyId,
+        commentId: cleanCommentId,
+        replyId: cleanReplyId,
       });
 
-      const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+      const rowIndex = validRowNumber - 1;
       const { comments: updatedComments } = await getNativeCellComments(
         token,
         spreadsheetId,
         MAIN_TAB,
         rowIndex,
-        sheetRowNumber,
+        validRowNumber,
       );
       res.json({ success: true, comments: updatedComments });
     } catch (error) {
@@ -1416,7 +1466,16 @@ app.delete(
 
 app.post("/api/dcr/:dcrId/comment/resolve", async (req, res) => {
   try {
-    const { commentId, sheetRowNumber, resolved } = req.body;
+    const cleanCommentId = validateNonEmptyText(
+      req.body?.commentId,
+      "commentId",
+    );
+    const validRowNumber = validatePositiveInt(
+      req.body?.sheetRowNumber,
+      "sheetRowNumber",
+    );
+    const { resolved } = req.body;
+
     const sessionCtx = await resolveActiveSession(req, res);
     const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
     const token = sessionCtx.accessToken;
@@ -1432,7 +1491,7 @@ app.post("/api/dcr/:dcrId/comment/resolve", async (req, res) => {
         requests: [
           {
             addCommentReply: {
-              commentId,
+              commentId: cleanCommentId,
               post: {
                 commentAction: Boolean(resolved) ? "RESOLVE" : "REOPEN",
               },
@@ -1442,13 +1501,13 @@ app.post("/api/dcr/:dcrId/comment/resolve", async (req, res) => {
       },
     });
 
-    const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+    const rowIndex = validRowNumber - 1;
     const { comments: updatedComments } = await getNativeCellComments(
       token,
       spreadsheetId,
       MAIN_TAB,
       rowIndex,
-      sheetRowNumber,
+      validRowNumber,
     );
 
     res.json({ success: true, comments: updatedComments });
@@ -1465,8 +1524,15 @@ app.post("/api/dcr/:dcrId/comment/resolve", async (req, res) => {
 
 app.delete("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
   try {
-    const { commentId } = req.params;
-    const sheetRowNumber = req.query.sheetRowNumber;
+    const cleanCommentId = validateNonEmptyText(
+      req.params.commentId,
+      "commentId",
+    );
+    const validRowNumber = validatePositiveInt(
+      req.query.sheetRowNumber,
+      "sheetRowNumber",
+    );
+
     const sessionCtx = await resolveActiveSession(req, res);
     const sheets = getSheetsClientFromSession(sessionCtx.oauth2Client);
     const drive = getDriveClientFromSession(sessionCtx.oauth2Client);
@@ -1479,16 +1545,16 @@ app.delete("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
 
     await drive.comments.delete({
       fileId: spreadsheetId,
-      commentId,
+      commentId: cleanCommentId,
     });
 
-    const rowIndex = (Number(sheetRowNumber) || 1) - 1;
+    const rowIndex = validRowNumber - 1;
     const { comments: updatedComments } = await getNativeCellComments(
       token,
       spreadsheetId,
       MAIN_TAB,
       rowIndex,
-      sheetRowNumber,
+      validRowNumber,
     );
     res.json({ success: true, comments: updatedComments });
   } catch (error) {
@@ -1524,7 +1590,7 @@ app.post("/api/dcr/:dcrId/batch", async (req, res) => {
 
     if (hasMainUpdates) {
       for (const colLetter of Object.keys(updates)) {
-        const cleanCol = colLetter.trim().toUpperCase();
+        const cleanCol = validateColLetter(colLetter);
         const colIndex = colLetterToIndex(cleanCol);
         if (colIndex >= 2 && colIndex <= 24) {
           return res.status(403).json({
@@ -1554,7 +1620,7 @@ app.post("/api/dcr/:dcrId/batch", async (req, res) => {
       }
 
       for (const colLetter of Object.keys(formResponseUpdates)) {
-        const cleanCol = colLetter.trim().toUpperCase();
+        const cleanCol = validateColLetter(colLetter);
         const colIndex = colLetterToIndex(cleanCol);
 
         if (colIndex === 24) {
