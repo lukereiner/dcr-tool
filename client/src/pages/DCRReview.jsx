@@ -119,6 +119,10 @@ const FORM_RESPONSE_DROPDOWN_FALLBACKS = {
   R: ["Coax", "Fiber", "Both"],
 };
 
+const MAX_UPLOAD_FILES = 25;
+const MAX_UPLOAD_FILE_SIZE_MB = 50;
+const MAX_UPLOAD_FILE_SIZE_BYTES = MAX_UPLOAD_FILE_SIZE_MB * 1024 * 1024;
+
 function getFileBadge(mimeType, name) {
   if (mimeType === "application/vnd.google-apps.folder") {
     return {
@@ -1277,14 +1281,7 @@ export default function DCRReview({
     } finally {
       inFlightSnapshotRef.current = null;
     }
-  }, [
-    dcrData,
-    dcrId,
-    logout,
-    onRecordUpdated,
-    showToast,
-    activeRegion?.id,
-  ]);
+  }, [dcrData, dcrId, logout, onRecordUpdated, showToast, activeRegion?.id]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -1546,6 +1543,33 @@ export default function DCRReview({
     emptyFolders = [],
     topLevelFoldersCount = 0,
   ) => {
+    if (fileEntries.length > MAX_UPLOAD_FILES) {
+      showToast(
+        `You selected ${fileEntries.length} files. Please upload a maximum of ${MAX_UPLOAD_FILES} files per batch.`,
+        "error",
+      );
+      return;
+    }
+
+    const oversizedFiles = fileEntries.filter(
+      ({ file }) => file.size > MAX_UPLOAD_FILE_SIZE_BYTES,
+    );
+    if (oversizedFiles.length > 0) {
+      const sampleNames = oversizedFiles
+        .slice(0, 3)
+        .map(({ file }) => file.name)
+        .join(", ");
+      const extraCount =
+        oversizedFiles.length > 3
+          ? ` (+${oversizedFiles.length - 3} more)`
+          : "";
+      showToast(
+        `File(s) exceed the ${MAX_UPLOAD_FILE_SIZE_MB} MB limit: ${sampleNames}${extraCount}. Please reduce file size and try again.`,
+        "error",
+      );
+      return;
+    }
+
     const controller = new AbortController();
     uploadAbortControllerRef.current = controller;
     uploadCancelledRef.current = false;
