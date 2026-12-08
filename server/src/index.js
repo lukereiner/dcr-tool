@@ -23,6 +23,8 @@ import {
   sanitizeDriveFolderPath,
   sanitizeDriveFilePath,
 } from "../utils/sanitizeDrivePath.js";
+import helmet from "helmet";
+import { sendErrorResponse } from "../utils/sendErrorResponse.js";
 
 dotenv.config();
 
@@ -31,6 +33,17 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.set("trust proxy", Number(process.env.TRUST_PROXY || 1));
+app.use(
+  helmet({
+    // Required so Google Sign-In popups ("postmessage") can communicate with app
+    crossOriginOpenerPolicy: { policy: "same-origin-allow-popups" },
+    // Allows Drive images streamed from /api/drive/file/:fileId to render on frontend
+    crossOriginResourcePolicy: { policy: "same-site" },
+    // Disabled for now so Google OAuth scripts and Vite assets aren't blocked;
+    // can be configured with an explicit allowlist later if needed
+    contentSecurityPolicy: false,
+  }),
+);
 app.use(express.json({ limit: "1mb" }));
 const PORT = process.env.PORT || 5000;
 
@@ -924,10 +937,7 @@ app.get("/api/auth/me", async (req, res) => {
       "Error in /api/auth/me:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to verify user session.");
   }
 });
 
@@ -971,10 +981,7 @@ app.get("/api/sheet", async (req, res) => {
       "Error fetching sheet:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to fetch sheet data.");
   }
 });
 
@@ -1019,10 +1026,7 @@ app.post("/api/sheet/cell", async (req, res) => {
       "Error updating cell:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to update cell.");
   }
 });
 
@@ -1190,10 +1194,7 @@ app.get("/api/dcr/:dcrId", async (req, res) => {
       "Error fetching DCR details:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to fetch DCR details.");
   }
 });
 
@@ -1251,9 +1252,7 @@ app.post("/api/dcr/:dcrId/comment", async (req, res) => {
       "Error adding native comment:",
       error?.response?.data || error.message,
     );
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error?.response?.data?.error?.message || error.message });
+    return sendErrorResponse(res, error, "Failed to add comment.");
   }
 });
 
@@ -1300,9 +1299,7 @@ app.patch("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
       "Error editing comment:",
       error?.response?.data || error.message,
     );
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error?.response?.data?.error?.message || error.message });
+    return sendErrorResponse(res, error, "Failed to edit comment.");
   }
 });
 
@@ -1357,9 +1354,7 @@ app.post("/api/dcr/:dcrId/comment/:commentId/reply", async (req, res) => {
       "Error replying to comment:",
       error?.response?.data || error.message,
     );
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error?.response?.data?.error?.message || error.message });
+    return sendErrorResponse(res, error, "Failed to add reply.");
   }
 });
 
@@ -1410,9 +1405,7 @@ app.patch(
         "Error editing reply:",
         error?.response?.data || error.message,
       );
-      res.status(error.statusCode || 500).json({
-        error: error?.response?.data?.error?.message || error.message,
-      });
+      return sendErrorResponse(res, error, "Failed to edit reply.");
     }
   },
 );
@@ -1461,9 +1454,7 @@ app.delete(
         "Error deleting reply:",
         error?.response?.data || error.message,
       );
-      res.status(error.statusCode || 500).json({
-        error: error?.response?.data?.error?.message || error.message,
-      });
+      return sendErrorResponse(res, error, "Failed to delete reply.");
     }
   },
 );
@@ -1520,9 +1511,7 @@ app.post("/api/dcr/:dcrId/comment/resolve", async (req, res) => {
       "Error resolving native comment:",
       error?.response?.data || error.message,
     );
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error?.response?.data?.error?.message || error.message });
+    return sendErrorResponse(res, error, "Failed to update comment status.");
   }
 });
 
@@ -1566,9 +1555,7 @@ app.delete("/api/dcr/:dcrId/comment/:commentId", async (req, res) => {
       "Error deleting native comment:",
       error?.response?.data || error.message,
     );
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error?.response?.data?.error?.message || error.message });
+    return sendErrorResponse(res, error, "Failed to delete comment.");
   }
 });
 
@@ -1784,10 +1771,7 @@ app.post("/api/dcr/:dcrId/batch", async (req, res) => {
       "Error batch updating DCR:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to update DCR.");
   }
 });
 
@@ -1822,10 +1806,7 @@ app.get(
       res.json({ files, images });
     } catch (err) {
       console.error("Error listing folder files:", err);
-      const status = err.statusCode || err?.response?.status || 500;
-      res
-        .status(status)
-        .json({ error: err.message || "Failed to list folder files" });
+      return sendErrorResponse(res, err, "Failed to list folder files.");
     }
   },
 );
@@ -2159,11 +2140,12 @@ app.post(
         return;
       }
       console.error("Error uploading file(s) to Google Drive:", err);
-      const status = err.statusCode || err?.response?.status || 500;
       if (!res.headersSent) {
-        res.status(status).json({
-          error: err.message || "Failed to upload files to Google Drive",
-        });
+        return sendErrorResponse(
+          res,
+          err,
+          "Failed to upload files to Google Drive.",
+        );
       }
     } finally {
       res.off("close", handleClientDisconnect);
@@ -2194,8 +2176,7 @@ app.delete(
       res.json({ success: true, message: "File moved to Google Drive trash" });
     } catch (err) {
       console.error("Error moving file to Google Drive trash:", err);
-      const status = err.statusCode || err?.response?.status || 500;
-      res.status(status).json({ error: err.message || "Failed to trash file" });
+      return sendErrorResponse(res, err, "Failed to trash file.");
     }
   },
 );
@@ -2407,10 +2388,7 @@ app.get("/api/master", async (req, res) => {
       "Error fetching Master data:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to fetch Master data.");
   }
 });
 
@@ -2500,10 +2478,7 @@ app.post("/api/master/control", async (req, res) => {
       "Error updating Master control:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to update Master control.");
   }
 });
 
@@ -2550,10 +2525,7 @@ app.post("/api/master/mileage", async (req, res) => {
       "Error updating Mileage Table cell:",
       error?.response?.data || error.message,
     );
-    const status = error.statusCode || error?.response?.status || 500;
-    res.status(status).json({
-      error: error?.response?.data?.error?.message || error.message,
-    });
+    return sendErrorResponse(res, error, "Failed to update Mileage Table.");
   }
 });
 
